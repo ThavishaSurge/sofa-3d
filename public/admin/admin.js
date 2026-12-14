@@ -1,4 +1,5 @@
 // Sofa 3D admin – dependency-free SPA.
+import { spinFor } from '/shared/spins.js';
 const $app = document.getElementById('app');
 const $top = document.getElementById('top-right');
 
@@ -76,18 +77,18 @@ async function renderList() {
     location.hash = `#/p/${p.id}`;
   };
   $app.replaceChildren(
-    h('div', { class: 'list-head' }, h('h2', {}, '3D products'),
+    h('div', { class: 'list-head' }, h('h2', {}, '360° products'),
       h('div', { class: 'row' }, h('button', { onclick: () => (location.hash = '#/shopify') }, '⇅ Shopify sync'), h('button', { class: 'primary', onclick: create }, '+ New product'))),
     h('div', { class: 'card', style: 'padding:0' },
       items.length ? h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Shopify handle'), h('th', {}, 'Model'), h('th', {}, 'Options'), h('th', {}, 'Variants'), h('th', {}, 'Updated'))),
+        h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Shopify handle'), h('th', {}, '360° views'), h('th', {}, 'Options'), h('th', {}, 'Variants'), h('th', {}, 'Updated'))),
         h('tbody', {}, items.map((p) => h('tr', { class: 'click', onclick: () => (location.hash = `#/p/${p.id}`) },
           h('td', {}, h('strong', {}, p.name)),
           h('td', { class: 'mono' }, p.handle || h('span', { class: 'muted' }, '—')),
-          h('td', {}, p.hasModel ? h('span', { class: 'pill' }, 'Uploaded') : h('span', { class: 'pill warn' }, 'Missing')),
+          h('td', {}, !p.spins ? h('span', { class: 'pill warn' }, 'No images') : p.missing ? h('span', { class: 'pill warn' }, `${p.missing} variant(s) without one`) : h('span', { class: 'pill' }, `${p.spins} image set(s)`)),
           h('td', {}, p.options), h('td', {}, p.variants),
           h('td', { class: 'muted' }, new Date(p.updatedAt + 'Z').toLocaleString()))))
-      ) : h('div', { class: 'empty' }, 'No products yet. Create one, upload a .glb sofa model and its fabric textures.')));
+      ) : h('div', { class: 'empty' }, 'No products yet. Create one and upload the 360° renders for each fabric and colour.')));
 }
 
 // ---------- Shopify sync ----------
@@ -133,7 +134,7 @@ async function renderSync() {
     h('div', { class: 'card' },
       h('h3', {}, 'What to sync'),
       h('div', { class: 'stack' },
-        h('label', { class: 'f' }, 'Template – new products copy its model, files and every option effect', template),
+        h('label', { class: 'f' }, 'Template – new products copy its options and viewer settings (each product gets its own 360° images)', template),
         h('label', { class: 'f' }, 'Shopify search (Admin API) – every matching product, drafts included', query),
         h('label', { class: 'f' }, 'And/or these handles', handles),
         h('label', { class: 'f' }, 'Store domain', shopDomain),
@@ -148,22 +149,22 @@ async function renderSync() {
 }
 function resultTable(results, dryRun) {
   return h('div', { class: 'card', style: 'padding:0' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['Product', 'Result', 'Variants', 'Fixed from tags', 'Needs effects'].map((t) => h('th', {}, t)))),
+    h('thead', {}, h('tr', {}, ['Product', 'Result', 'Variants', 'Fixed from tags', 'Needs 360° images'].map((t) => h('th', {}, t)))),
     h('tbody', {}, results.map((r) => h('tr', { class: r.id ? 'click' : '', onclick: r.id ? () => (location.hash = `#/p/${r.id}`) : null },
       h('td', {}, h('strong', {}, r.title || r.handle), h('div', { class: 'mono muted' }, r.handle, r.status && r.status !== 'ACTIVE' ? ` · ${r.status.toLowerCase()}` : '')),
       h('td', {}, r.action === 'error' ? h('span', { class: 'pill warn' }, r.error) : h('span', { class: 'pill' }, dryRun ? `will be ${r.action}` : r.action)),
       h('td', {}, r.variants ?? '—', r.unmapped ? h('div', { class: 'pill warn' }, `${r.unmapped} not fully mapped`) : null),
       h('td', { class: 'muted' }, (r.fixed || []).join(' · ') || '—'),
-      h('td', {}, r.unfilled?.length ? h('span', { class: 'pill warn' }, r.unfilled.join(', ')) : r.action === 'error' ? '' : '✓'))))));
+      h('td', {}, r.unfilled?.length ? h('span', { class: 'pill warn' }, r.unfilled.length > 6 ? `${r.unfilled.length} variants` : r.unfilled.join(', ')) : r.action === 'error' ? '' : '✓'))))));
 }
 
 // ---------- editor ----------
-const S = { product: null, meta: { meshes: [], materials: [], nodes: [] }, tab: 'setup', dirty: false, lastState: null };
+const S = { product: null, tab: 'images', dirty: false, lastState: null, upload: null };
 let $preview, $root;
 
 async function openEditor(id) {
   const p = await api('GET', `/api/products/${id}`);
-  S.product = p; S.dirty = false; S.meta = { meshes: [], materials: [], nodes: [] };
+  S.product = p; S.dirty = false;
   $preview = h('iframe', { src: `/embed/${p.id}?ui=1&autorotate=0`, title: 'Preview' });
   $root = h('div');
   $app.replaceChildren($root);
@@ -173,11 +174,10 @@ async function openEditor(id) {
 window.addEventListener('message', (e) => {
   if (!$preview || e.source !== $preview.contentWindow) return;
   const d = e.data || {};
-  if (d.type === 'sofa3d:meta') { S.meta = d.meta; if (S.tab === 'options' || S.tab === 'setup') renderTab(); }
   if (d.type === 'sofa3d:state') { S.lastState = d.state; const s = document.getElementById('pv-state'); if (s) s.textContent = describeState(d.state); }
   if (d.type === 'sofa3d:ready' && S.restore) { $preview.contentWindow.postMessage({ type: 'sofa3d:setOptions', options: S.restore }, '*'); S.restore = null; }
 });
-const describeState = (st) => Object.entries(st.selections || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') + (st.variantId ? `  →  variant ${st.variantId}` : '');
+const describeState = (st) => Object.entries(st.selections || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') + (st.variantId ? `  →  variant ${st.variantId}` : '') + (st.spin ? `  ·  ${st.spin}` : '');
 
 function markDirty() { S.dirty = true; document.querySelector('.ed-head')?.classList.add('dirty'); }
 async function save() {
@@ -210,13 +210,13 @@ function renderEditor() {
     const name = prompt('Name for the copy', p.name + ' (copy)');
     if (!name) return;
     const r = await api('POST', `/api/products/${p.id}/duplicate`, { name });
-    toast('Duplicated – set its Shopify handle and import its variants');
+    toast('Duplicated – set its Shopify handle, import its variants and upload its 360° images');
     location.hash = `#/p/${r.id}`;
   };
   $root.replaceChildren(
     h('div', { class: 'ed-head' + (S.dirty ? ' dirty' : '') },
       h('a', { href: '#/', class: 'btn' }, '←'), title, h('span', { class: 'dirty-dot', title: 'Unsaved changes' }),
-      h('button', { onclick: duplicate, title: 'Copy model, fabrics and options to a new product (e.g. another construction sold as a separate Shopify product)' }, 'Duplicate'),
+      h('button', { onclick: duplicate, title: 'Copy options and viewer settings to a new product (e.g. another size sold as a separate Shopify product). The 360° images are not copied.' }, 'Duplicate'),
       h('button', { class: 'danger', onclick: del }, 'Delete'),
       h('button', { class: 'primary', onclick: save, id: 'save-btn' }, 'Save')),
     h('div', { class: 'editor' },
@@ -231,182 +231,178 @@ function renderEditor() {
 function renderTab() {
   const c = S.product.config;
   const tabs = [
-    ['setup', 'Model & files'], ['options', 'Options', c.options.length], ['variants', 'Shopify variants', c.variants.length], ['embed', 'Embed'],
+    ['images', '360° images', c.spins.length], ['options', 'Options', c.options.length], ['variants', 'Shopify variants', c.variants.length], ['embed', 'Embed'],
   ];
   document.getElementById('tabs').replaceChildren(...tabs.map(([k, label, n]) =>
     h('button', { class: S.tab === k ? 'on' : '', onclick: () => { S.tab = k; renderTab(); } }, label, n != null ? h('span', { class: 'count' }, n) : null)));
   const body = document.getElementById('tab-body');
   const scroll = window.scrollY;
-  body.replaceChildren(({ setup: tabSetup, options: tabOptions, variants: tabVariants, embed: tabEmbed })[S.tab]());
+  body.replaceChildren(({ images: tabImages, options: tabOptions, variants: tabVariants, embed: tabEmbed })[S.tab]());
   window.scrollTo(0, scroll);
 }
 
-// ---------- tab: setup ----------
-function dropZone(label, accept, onFiles) {
-  const input = h('input', { type: 'file', multiple: true, accept, onchange: (e) => onFiles([...e.target.files]) });
+// ---------- tab: 360° images ----------
+const IMAGE_RE = /\.(png|webp|jpe?g)$/i;
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+
+// Dropped folders are read too, so the renderer's folder (e.g. "MOSS VELVET") can be dropped as is.
+async function droppedFiles(dt) {
+  const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return { files: [...dt.files] };
+  const files = [];
+  let folder = null;
+  const walk = async (entry) => {
+    if (entry.isFile) return files.push(await new Promise((res, rej) => entry.file(res, rej)));
+    folder ||= entry.name;
+    const reader = entry.createReader();
+    for (let batch; (batch = await new Promise((res, rej) => reader.readEntries(res, rej))).length;) for (const e of batch) await walk(e);
+  };
+  for (const e of entries) await walk(e);
+  return { files, folder };
+}
+function dropZone(label, onFiles) {
+  const input = h('input', { type: 'file', multiple: true, accept: '.png,.webp,.jpg,.jpeg', onchange: (e) => { onFiles({ files: [...e.target.files] }); e.target.value = ''; } });
   const z = h('label', { class: 'drop' }, input, label);
   z.addEventListener('dragover', (e) => { e.preventDefault(); z.classList.add('over'); });
   z.addEventListener('dragleave', () => z.classList.remove('over'));
-  z.addEventListener('drop', (e) => { e.preventDefault(); z.classList.remove('over'); onFiles([...e.dataTransfer.files]); });
+  z.addEventListener('drop', async (e) => { e.preventDefault(); z.classList.remove('over'); onFiles(await droppedFiles(e.dataTransfer)); });
   return z;
 }
-async function uploadFiles(files) {
-  if (!files.length) return;
-  const fd = new FormData();
-  files.forEach((f) => fd.append('files', f));
-  toast(`Uploading ${files.length} file(s)…`);
-  try {
-    const r = await api('POST', `/api/products/${S.product.id}/assets`, fd);
-    S.product.assets.push(...r.assets);
-    // keep local unsaved edits, only adopt the server's model choice
-    if (!S.product.config.modelAssetId) S.product.config.modelAssetId = r.config.modelAssetId;
-    toast(`Uploaded ${r.assets.length} file(s)`);
-    if (r.assets.some((a) => a.kind === 'model')) reloadPreview();
-    renderTab();
-  } catch (e) { toast(e.message, true); }
+
+// "MOSS0001.png … MOSS0024.png" -> "Moss"; a dropped folder's name wins
+function setName(files, folder) {
+  const raw = folder || files[0].name.replace(/\.[^.]+$/, '').replace(/[\s_-]*\d+$/, '');
+  const name = raw.replace(/[_-]+/g, ' ').trim();
+  return (name === name.toUpperCase() ? name.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()) : name) || 'New image set';
 }
-async function deleteAsset(a) {
-  if (!confirm(`Delete ${a.name}?`)) return;
-  await api('DELETE', `/api/products/${S.product.id}/assets/${a.id}`);
-  S.product.assets = S.product.assets.filter((x) => x.id !== a.id);
-  if (S.product.config.modelAssetId === a.id) S.product.config.modelAssetId = null;
+// pre-select option values whose names appear in the set's name ("Moss Velvet" -> Colour: Moss)
+function guessMatch(name) {
+  const n = ` ${norm(name).replace(/[^a-z0-9"]+/g, ' ')} `;
+  const match = {};
+  for (const o of S.product.config.options) {
+    const hit = o.values.filter((v) => [v.name, ...(v.aliases || [])].some((x) => n.includes(` ${norm(x).replace(/[^a-z0-9"]+/g, ' ').trim()} `)))
+      .sort((a, b) => b.name.length - a.name.length)[0];
+    if (hit) match[o.id] = hit.id;
+  }
+  return match;
+}
+
+function adopt(r) {
+  S.product = { ...S.product, ...r, name: S.product.name };
+  S.dirty = false;
+  document.querySelector('.ed-head')?.classList.remove('dirty');
+}
+
+// Uploads in small batches so a 24-image set never hits request size limits; the server converts each to WebP.
+async function uploadSet({ files, folder }, spin) {
+  const imgs = files.filter((f) => IMAGE_RE.test(f.name)).sort(byName);
+  if (!imgs.length) return toast('No images found – use .png (transparent), .webp or .jpg files', true);
+  if (S.upload) return toast('An upload is already running', true);
+  const id = S.product.id, replacing = !!spin;
+  try {
+    if (S.dirty) await save();
+    S.upload = { spin: spin?.id, done: 0, total: imgs.length };
+    if (!spin) {
+      const name = setName(imgs, folder);
+      const r = await api('POST', `/api/products/${id}/spins`, { name, match: guessMatch(name) });
+      adopt(r); spin = r.spin; S.upload.spin = spin.id;
+    }
+    renderTab();
+    const BATCH = 4;
+    for (let i = 0; i < imgs.length; i += BATCH) {
+      const fd = new FormData();
+      imgs.slice(i, i + BATCH).forEach((f) => fd.append('files', f, f.name));
+      const r = await api('POST', `/api/products/${id}/spins/${spin.id}/frames${i === 0 && replacing ? '?replace=1' : ''}`, fd);
+      adopt(r);
+      S.upload.done = Math.min(imgs.length, i + BATCH);
+      renderTab();
+    }
+    toast(`Uploaded ${imgs.length} image(s) to "${spin.name}"`);
+    reloadPreview();
+  } catch (e) { toast(e.message, true); }
+  S.upload = null;
   renderTab();
 }
-function tabSetup() {
+
+function frameUrl(frameId, size = 's') {
+  const a = S.product.assets.find((x) => x.id === frameId);
+  return a ? `${a.url}?s=${size}` : '';
+}
+
+function spinCard(spin) {
   const c = S.product.config;
-  const models = S.product.assets.filter((a) => a.kind === 'model');
-  const textures = S.product.assets.filter((a) => a.kind === 'texture');
-  const kb = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB');
+  const up = S.upload?.spin === spin.id ? S.upload : null;
+  const shows = c.variants.filter((v) => spinFor(c.spins, { ...c.defaults, ...v.selections }) === spin).length;
+  const replace = h('input', { type: 'file', multiple: true, accept: '.png,.webp,.jpg,.jpeg', style: 'display:none',
+    onchange: (e) => { if (confirm(`Replace the ${spin.frames.length} image(s) in "${spin.name}"?`)) uploadSet({ files: [...e.target.files] }, spin); e.target.value = ''; } });
+  const del = async () => {
+    if (!confirm(`Delete "${spin.name}" and its ${spin.frames.length} image(s)?`)) return;
+    if (S.dirty) await save();
+    try { adopt(await api('DELETE', `/api/products/${S.product.id}/spins/${spin.id}`)); reloadPreview(); renderTab(); } catch (e) { toast(e.message, true); }
+  };
+  const preview = () => $preview.contentWindow.postMessage({ type: 'sofa3d:setOptions', options: spin.match }, '*');
+  return h('div', { class: 'spin-card' },
+    h('div', { class: 'spin-head' },
+      h('input', { value: spin.name, 'aria-label': 'Image set name', oninput: (e) => { spin.name = e.target.value; markDirty(); } }),
+      h('span', { class: 'pill' + (spin.frames.length ? '' : ' warn') }, `${spin.frames.length} angle${spin.frames.length === 1 ? '' : 's'}`),
+      h('span', { style: 'flex:1' }),
+      h('button', { class: 'small', onclick: preview, disabled: !spin.frames.length || S.dirty, title: S.dirty ? 'Save first' : 'Show this set in the preview' }, 'Preview'),
+      h('button', { class: 'small', onclick: () => replace.click(), disabled: !!S.upload }, 'Replace images'), replace,
+      h('button', { class: 'small danger', onclick: del, disabled: !!S.upload }, 'Delete')),
+    h('div', { class: 'spin-match' },
+      h('span', { class: 'help' }, 'Shows when'),
+      c.options.length ? c.options.map((o) => h('label', { class: 'f' }, o.name,
+        h('select', { onchange: (e) => { if (e.target.value) spin.match[o.id] = e.target.value; else delete spin.match[o.id]; markDirty(); } },
+          h('option', { value: '' }, `Any ${o.name.toLowerCase()}`),
+          o.values.map((v) => h('option', { value: v.id, selected: spin.match[o.id] === v.id }, v.name)))))
+        : h('span', { class: 'help' }, 'always – import the Shopify variants to choose which options it belongs to'),
+      c.variants.length ? h('span', { class: 'help' }, `· used by ${shows} of ${c.variants.length} variant(s)`) : null),
+    up ? h('div', { class: 'upload-bar' }, h('progress', { max: up.total, value: up.done }), `Uploading and converting ${up.done} / ${up.total}…`) : null,
+    spin.frames.length ? h('div', { class: 'strip' }, spin.frames.map((f, i) =>
+      h('img', { src: frameUrl(f), loading: 'lazy', alt: `Angle ${i + 1}`, title: `Angle ${i + 1} – ${S.product.assets.find((a) => a.id === f)?.name || ''}` })))
+      : !up ? h('p', { class: 'help' }, 'No images yet – use Replace images.') : null);
+}
+
+function tabImages() {
+  const c = S.product.config;
+  const missing = c.variants.filter((v) => !spinFor(c.spins, { ...c.defaults, ...v.selections }));
+  const maxFrames = Math.max(0, ...c.spins.map((s) => s.frames.length));
+  const bg = c.viewer.background || '#ffffff';
   return h('div', {},
     h('div', { class: 'card' },
-      h('h3', {}, '3D model'),
-      h('p', { class: 'sub' }, 'Upload a .glb file (export from Blender/3ds Max as glTF Binary). Give the fabric parts their own material name, e.g. "Fabric", and wooden legs "Legs". Extra models can be used for construction types that change the shape.'),
-      dropZone('Drop .glb files here or click to choose', '.glb', uploadFiles),
-      h('div', { class: 'files models' }, models.map((a) => h('div', { class: 'file' + (c.modelAssetId === a.id ? ' main' : '') },
-        h('div', { class: 'thumb' }, '⬢'),
-        h('div', { class: 'nm', title: a.name }, a.name, h('br'), h('span', { class: 'muted' }, kb(a.size))),
-        h('div', { class: 'nm' }, c.modelAssetId === a.id ? h('span', { class: 'pill' }, 'Main model')
-          : h('button', { class: 'small', onclick: () => { c.modelAssetId = a.id; markDirty(); renderTab(); } }, 'Make main')),
-        h('button', { class: 'x', onclick: () => deleteAsset(a) }, '×')))),
-      S.meta.materials.length ? h('p', { class: 'help' }, 'Detected in main model – materials: ', S.meta.materials.map((m) => h('code', {}, m)).flatMap((x) => [x, ' ']),
-        h('br'), 'meshes/nodes: ', S.meta.nodes.slice(0, 40).map((m) => h('code', {}, m)).flatMap((x) => [x, ' '])) : null),
-    h('div', { class: 'card' },
-      h('h3', {}, 'Fabric textures'),
-      h('p', { class: 'sub' }, 'Upload seamless fabric images (.jpg/.png/.webp, 1024–2048px). Optional normal/roughness maps add realism. Use light/neutral textures if colours should tint them.'),
-      dropZone('Drop fabric images here or click to choose', '.jpg,.jpeg,.png,.webp', uploadFiles),
-      h('div', { class: 'files' }, textures.map((a) => h('div', { class: 'file' },
-        h('div', { class: 'thumb', style: `background-image:url('${a.url}')` }),
-        h('div', { class: 'nm', title: a.name }, a.name),
-        h('button', { class: 'x', onclick: () => deleteAsset(a) }, '×'))))),
-    h('div', { class: 'card' },
+      h('h3', {}, '360° image sets'),
+      h('p', { class: 'sub' }, 'One set = every angle of one look, e.g. the Elevate in Moss Recycled Velvet. Drop the renderer’s folder (or select all its images): ',
+        'they’re ordered by file name (MOSS0001, MOSS0002 …) and converted to fast-loading WebP. Transparent PNGs work best – the background colour is added below.'),
+      dropZone(S.upload ? 'Uploading…' : 'Drop a folder of angle images here, or click to choose files – creates a new set', (r) => uploadSet(r)),
+      c.variants.length ? h('p', { class: 'help', style: 'margin:10px 0 0' },
+        missing.length ? h('span', { class: 'pill warn' }, `${missing.length} of ${c.variants.length} variant(s) have no 360° view`) : h('span', { class: 'pill' }, `Every variant has a 360° view`),
+        missing.length ? ` – ${missing.slice(0, 8).map((v) => v.title).join(', ')}${missing.length > 8 ? '…' : ''}` : '') : null),
+    c.spins.length ? h('div', { style: 'margin-top:14px' }, c.spins.map(spinCard)) : null,
+    h('div', { class: 'card', style: 'margin-top:14px' },
       h('h3', {}, 'Viewer'),
       h('div', { class: 'row' },
-        h('label', { class: 'f' }, 'Background', h('select', { onchange: (e) => { c.viewer.background = e.target.value === 'transparent' ? 'transparent' : (c.viewer._bg || '#ffffff'); markDirty(); renderTab(); } },
-          h('option', { value: 'transparent', selected: c.viewer.background === 'transparent' }, 'Transparent (blend with page)'),
-          h('option', { value: 'color', selected: c.viewer.background !== 'transparent' }, 'Solid colour'))),
-        c.viewer.background !== 'transparent' ? h('label', { class: 'f' }, 'Colour', h('input', { type: 'color', value: c.viewer.background, oninput: (e) => { c.viewer.background = c.viewer._bg = e.target.value; markDirty(); } })) : null,
-        h('label', { class: 'f' }, 'Exposure', h('input', { type: 'number', step: '0.1', min: '0.2', max: '3', value: c.viewer.exposure ?? 1, oninput: (e) => { c.viewer.exposure = +e.target.value || 1; markDirty(); } })),
+        h('label', { class: 'f' }, 'Background', h('div', { class: 'row', style: 'gap:6px;align-items:center' },
+          h('input', { type: 'color', value: bg === 'transparent' ? '#ffffff' : bg, disabled: bg === 'transparent', 'aria-label': 'Background colour',
+            oninput: (e) => { c.viewer.background = e.target.value; markDirty(); } }),
+          h('label', { class: 'row', style: 'gap:4px;align-items:center;color:var(--ink)' },
+            h('input', { type: 'checkbox', checked: bg === 'transparent', onchange: (e) => { c.viewer.background = e.target.checked ? 'transparent' : (c.viewer._bg || '#ffffff'); markDirty(); renderTab(); } }), 'Transparent'))),
+        h('label', { class: 'f' }, 'First angle shown', h('select', { onchange: (e) => { c.viewer.startFrame = +e.target.value; markDirty(); } },
+          Array.from({ length: Math.max(1, maxFrames) }, (_, i) => h('option', { value: i, selected: (c.viewer.startFrame || 0) === i }, `Angle ${i + 1}`)))),
+        h('label', { class: 'f' }, 'Drag direction', h('select', { onchange: (e) => { c.viewer.reverse = e.target.value === '1'; markDirty(); } },
+          h('option', { value: '0', selected: !c.viewer.reverse }, 'Normal'), h('option', { value: '1', selected: !!c.viewer.reverse }, 'Reversed'))),
         h('label', { class: 'f' }, 'Auto-rotate', h('select', { onchange: (e) => { c.viewer.autoRotate = e.target.value === '1'; markDirty(); } },
-          h('option', { value: '0', selected: !c.viewer.autoRotate }, 'Off'), h('option', { value: '1', selected: c.viewer.autoRotate }, 'On'))),
-        h('label', { class: 'f' }, 'Floor shadow', h('select', { onchange: (e) => { c.viewer.showFloorShadow = e.target.value === '1'; markDirty(); } },
-          h('option', { value: '1', selected: c.viewer.showFloorShadow !== false }, 'On'), h('option', { value: '0', selected: c.viewer.showFloorShadow === false }, 'Off'))))));
+          h('option', { value: '0', selected: !c.viewer.autoRotate }, 'Off'), h('option', { value: '1', selected: c.viewer.autoRotate }, 'On')))),
+      h('p', { class: 'help' }, 'Reverse the drag direction if dragging right turns the product the wrong way for a set of renders.')));
 }
 
 // ---------- tab: options ----------
-const EFFECT_TYPES = {
-  texture: 'Fabric texture', color: 'Colour', scale: 'Size (scale)', visibility: 'Show / hide parts', model: 'Swap model',
-};
-const GUESS = { fabric: 'texture', material: 'texture', colour: 'color', color: 'color', size: 'scale', construction: 'visibility', type: 'visibility', configuration: 'visibility', arm: 'visibility' };
-function newEffect(type) {
-  if (type === 'texture') return { type, targets: [], map: null, normalMap: null, roughnessMap: null, repeat: 1, roughness: '' };
-  if (type === 'color') return { type, targets: [], color: '#9a9a9a' };
-  if (type === 'scale') return { type, scale: [1, 1, 1] };
-  if (type === 'visibility') return { type, show: [], hide: [] };
-  if (type === 'model') return { type, model: null };
-}
-function swatchStyle(v) {
-  const t = (v.effects || []).find((e) => e.type === 'texture' && e.map);
-  const a = t && S.product.assets.find((x) => x.id === t.map);
-  if (a) return `background-image:url('${a.url}')`;
-  const col = (v.effects || []).find((e) => e.type === 'color');
-  return col ? `background:${col.color}` : '';
-}
-
-function namePicker(label, list, suggestions, onChange, hint) {
-  // text input (comma separated) + clickable chips for detected names
-  const input = h('input', { value: list.join(', '), placeholder: hint || 'material or mesh names, comma separated',
-    oninput: (e) => { list.splice(0, list.length, ...e.target.value.split(',').map((s) => s.trim()).filter(Boolean)); onChange(); refresh(); } });
-  const chipBox = h('div', { class: 'chips' });
-  function refresh() {
-    const on = new Set(list.map(norm));
-    chipBox.replaceChildren(...suggestions.map(([name, kind]) => h('span', {
-      class: 'chip ' + kind + (on.has(norm(name)) ? ' on' : ''), title: kind === 'mat' ? 'material' : 'mesh / node',
-      onclick: () => {
-        const i = list.findIndex((x) => norm(x) === norm(name));
-        if (i >= 0) list.splice(i, 1); else list.push(name);
-        input.value = list.join(', '); onChange(); refresh();
-      } }, name)));
-  }
-  refresh();
-  return h('label', { class: 'f targets' }, label, input, chipBox);
-}
-const matSuggestions = () => [...S.meta.materials.map((m) => [m, 'mat']), ...S.meta.meshes.filter((m) => !S.meta.materials.includes(m)).map((m) => [m, 'mesh'])];
-const nodeSuggestions = () => S.meta.nodes.map((n) => [n, 'mesh']);
-
-function assetSelect(kind, value, onChange, allowNone = true) {
-  const list = S.product.assets.filter((a) => a.kind === kind);
-  return h('select', { onchange: (e) => onChange(e.target.value || null) },
-    allowNone ? h('option', { value: '' }, '— none —') : null,
-    list.map((a) => h('option', { value: a.id, selected: a.id === value }, a.name)));
-}
-
-function effectEditor(e, onRemove, rerenderValue) {
-  const ch = () => markDirty();
-  const fields = [];
-  if (e.type === 'texture') {
-    fields.push(namePicker('Apply to (empty = whole model)', e.targets, matSuggestions(), ch));
-    fields.push(h('label', { class: 'f' }, 'Fabric image', assetSelect('texture', e.map, (v) => { e.map = v; ch(); rerenderValue(); })));
-    fields.push(h('label', { class: 'f' }, 'Normal map', assetSelect('texture', e.normalMap, (v) => { e.normalMap = v; ch(); })));
-    fields.push(h('label', { class: 'f' }, 'Roughness map', assetSelect('texture', e.roughnessMap, (v) => { e.roughnessMap = v; ch(); })));
-    fields.push(h('label', { class: 'f' }, 'Tiling', h('input', { type: 'number', step: '0.5', min: '0.1', value: e.repeat ?? 1, oninput: (ev) => { e.repeat = +ev.target.value || 1; ch(); } })));
-    fields.push(h('label', { class: 'f' }, 'Roughness', h('input', { type: 'number', step: '0.05', min: '0', max: '1', placeholder: 'auto', value: e.roughness ?? '', oninput: (ev) => { e.roughness = ev.target.value; ch(); } })));
-  } else if (e.type === 'color') {
-    fields.push(namePicker('Apply to (empty = whole model)', e.targets, matSuggestions(), ch));
-    const hex = h('input', { value: e.color, style: 'width:90px', oninput: (ev) => { e.color = ev.target.value; picker.value = ev.target.value; ch(); rerenderValue(true); } });
-    const picker = h('input', { type: 'color', value: e.color, oninput: (ev) => { e.color = ev.target.value; hex.value = ev.target.value; ch(); rerenderValue(true); } });
-    fields.push(h('label', { class: 'f' }, 'Colour', h('div', { class: 'row', style: 'gap:4px' }, picker, hex)));
-  } else if (e.type === 'scale') {
-    ['Width (X)', 'Height (Y)', 'Depth (Z)'].forEach((lbl, i) => fields.push(h('label', { class: 'f' }, lbl,
-      h('input', { type: 'number', step: '0.05', min: '0.1', value: e.scale[i], oninput: (ev) => { e.scale[i] = +ev.target.value || 1; ch(); } }))));
-    fields.push(h('span', { class: 'help' }, '1 = original size, 1.25 = 25% wider'));
-  } else if (e.type === 'visibility') {
-    fields.push(namePicker('Show', e.show, nodeSuggestions(), ch, 'node / mesh names'));
-    fields.push(namePicker('Hide', e.hide, nodeSuggestions(), ch, 'node / mesh names'));
-  } else if (e.type === 'model') {
-    fields.push(h('label', { class: 'f' }, 'Use model', assetSelect('model', e.model, (v) => { e.model = v; ch(); }, false)));
-    fields.push(h('span', { class: 'help' }, 'Use when the construction is a different 3D file. Material names should match the main model.'));
-  }
-  return h('div', { class: 'effect' }, h('span', { class: 'type' }, EFFECT_TYPES[e.type]), fields, h('button', { class: 'small danger', onclick: onRemove, title: 'Remove effect' }, '×'));
-}
-
 function valueEditor(opt, v, rerenderOpt) {
-  const el = h('div', { class: 'val' });
-  const sw = h('div', { class: 'sw', style: swatchStyle(v) });
-  const rerenderValue = (swOnly) => { sw.style.cssText = swatchStyle(v); if (!swOnly) el.replaceWith(valueEditor(opt, v, rerenderOpt)); };
-  const typeGuess = Object.entries(GUESS).find(([k]) => norm(opt.name).includes(k))?.[1] || 'texture';
-  const addSel = h('select', { onchange: (e) => { if (!e.target.value) return; v.effects.push(newEffect(e.target.value)); markDirty(); rerenderValue(); } },
-    h('option', { value: '' }, '+ Add effect…'), Object.entries(EFFECT_TYPES).map(([k, l]) => h('option', { value: k }, l + (k === typeGuess ? ' (suggested)' : ''))));
-  el.append(
-    h('div', { class: 'val-head' }, sw,
+  return h('div', { class: 'val' },
+    h('div', { class: 'val-head' },
       h('input', { value: v.name, placeholder: 'Value name (as in Shopify)', oninput: (e) => { v.name = e.target.value; markDirty(); } }),
       h('input', { value: (v.aliases || []).join(', '), placeholder: 'Aliases (other spellings), comma separated',
         oninput: (e) => { v.aliases = e.target.value.split(',').map((s) => s.trim()).filter(Boolean); markDirty(); } }),
-      h('div', { class: 'row', style: 'gap:4px' },
-        addSel,
-        h('button', { class: 'small danger', title: 'Delete value', onclick: () => { if (!confirm(`Delete value "${v.name}"?`)) return; opt.values.splice(opt.values.indexOf(v), 1); markDirty(); rerenderOpt(); } }, '×'))),
-    v.effects.length ? h('div', { class: 'effects' }, v.effects.map((e) => effectEditor(e, () => { v.effects.splice(v.effects.indexOf(e), 1); markDirty(); rerenderValue(); }, rerenderValue)))
-      : h('div', { class: 'effects help' }, 'No effect yet – choosing this value won’t change the model.'));
-  return el;
+      h('button', { class: 'small danger', title: 'Delete value', onclick: () => { if (!confirm(`Delete value "${v.name}"?`)) return; opt.values.splice(opt.values.indexOf(v), 1); markDirty(); rerenderOpt(); } }, '×')));
 }
 
 function optionEditor(opt) {
@@ -414,6 +410,12 @@ function optionEditor(opt) {
   const el = h('div', { class: 'opt' });
   const rerender = () => el.replaceWith(optionEditor(opt));
   const move = (d) => { const i = c.options.indexOf(opt); const j = i + d; if (j < 0 || j >= c.options.length) return; [c.options[i], c.options[j]] = [c.options[j], c.options[i]]; markDirty(); renderTab(); };
+  const remove = () => {
+    if (!confirm(`Delete option "${opt.name}" and its values?`)) return;
+    c.options.splice(c.options.indexOf(opt), 1); delete c.defaults[opt.id];
+    c.spins.forEach((s) => delete s.match[opt.id]);
+    markDirty(); renderTab();
+  };
   el.append(
     h('div', { class: 'opt-head' },
       h('input', { value: opt.name, placeholder: 'Option name (e.g. Fabric)', oninput: (e) => { opt.name = e.target.value; markDirty(); } }),
@@ -423,21 +425,20 @@ function optionEditor(opt) {
       h('span', { style: 'flex:1' }),
       h('button', { class: 'small', onclick: () => move(-1), title: 'Move up' }, '↑'),
       h('button', { class: 'small', onclick: () => move(1), title: 'Move down' }, '↓'),
-      h('button', { class: 'small danger', onclick: () => { if (!confirm(`Delete option "${opt.name}" and its values?`)) return; c.options.splice(c.options.indexOf(opt), 1); delete c.defaults[opt.id]; markDirty(); renderTab(); } }, 'Delete')),
+      h('button', { class: 'small danger', onclick: remove }, 'Delete')),
     ...opt.values.map((v) => valueEditor(opt, v, rerender)),
-    h('div', { class: 'val' }, h('button', { class: 'small', onclick: () => { opt.values.push({ id: uid(), name: '', aliases: [], effects: [] }); markDirty(); rerender(); } }, '+ Add value')));
+    h('div', { class: 'val' }, h('button', { class: 'small', onclick: () => { opt.values.push({ id: uid(), name: '', aliases: [] }); markDirty(); rerender(); } }, '+ Add value')));
   return el;
 }
 
 function tabOptions() {
   const c = S.product.config;
-  const presets = [['Fabric'], ['Colour'], ['Size'], ['Construction']];
+  const presets = [['Fabric'], ['Colour'], ['Size']];
   return h('div', {},
     h('div', { class: 'card' },
-      h('h3', {}, 'Options & what they change'),
-      h('p', { class: 'sub' }, 'Mirror your Shopify options (Fabric, Colour, Size, Construction…). Give each value one or more effects. ',
-        'Tip: import variants from Shopify first – options and values are created for you, then you just add effects.'),
-      !S.meta.materials.length ? h('p', { class: 'help' }, 'Material/mesh name suggestions appear once a model is uploaded and the preview has loaded.') : null,
+      h('h3', {}, 'Options'),
+      h('p', { class: 'sub' }, 'Mirror your Shopify options (Fabric, Colour, Size…). Each 360° image set says which values it shows; options that don’t change the look can stay “Any”. ',
+        'Tip: import variants from Shopify first – options and values are created for you.'),
       h('div', { class: 'row' },
         presets.filter(([n]) => !c.options.some((o) => norm(o.name) === norm(n))).map(([n]) =>
           h('button', { onclick: () => { c.options.push({ id: uid(), name: n, values: [] }); markDirty(); renderTab(); } }, '+ ' + n)),
@@ -515,7 +516,7 @@ function tabVariants() {
           h('button', { onclick: () => doImport({ productJson: json.value }) }, 'Import pasted JSON')))),
     h('div', { class: 'card' },
       h('h3', {}, `Variant mapping (${c.variants.length})`),
-      h('p', { class: 'sub' }, 'Each Shopify variant ID → the option values shown in 3D. ',
+      h('p', { class: 'sub' }, 'Each Shopify variant ID → its option values, which pick the 360° image set it shows. ',
         unmapped ? h('span', { class: 'pill warn' }, `${unmapped} variant(s) not fully mapped`) : c.variants.length ? h('span', { class: 'pill' }, 'All mapped') : null, ' ',
         h('span', { class: 'pill warn', id: 'missing-ids', style: missingIds ? '' : 'display:none' }, `${missingIds} row(s) missing a variant ID`),
         ' Click a row to preview it.'),
@@ -525,7 +526,7 @@ function tabVariants() {
         missingIds ? h('button', { onclick: () => fillIds(true), disabled: !c.shopify?.handle, title: 'Fill IDs, then delete rows whose combination is not sold in Shopify' }, 'Remove rows not in Shopify') : null,
         h('span', { class: 'help' }, 'Or find an ID in Shopify admin → Products → product → click a variant → the number at the end of the URL.')),
       c.variants.length ? h('div', { class: 'vt' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'Variant ID'), h('th', {}, 'Shopify title'), c.options.map((o) => h('th', {}, o.name)), h('th', {}))),
+        h('thead', {}, h('tr', {}, h('th', {}, 'Variant ID'), h('th', {}, 'Shopify title'), c.options.map((o) => h('th', {}, o.name)), h('th', {}, '360° view'), h('th', {}))),
         h('tbody', {}, c.variants.map((v) => h('tr', { 'data-id': v.id, class: S.activeVariant === v.id ? 'active' : '', onclick: (e) => { if (e.target.tagName !== 'SELECT' && e.target.tagName !== 'BUTTON') preview(v); } },
           h('td', {}, h('input', { class: 'mono', value: v.id, placeholder: 'Paste Shopify variant ID', style: 'width:160px;padding:4px 6px;font-size:12px' + (v.id ? '' : ';border-color:#e6a23c'),
             onchange: (e) => {
@@ -541,6 +542,7 @@ function tabVariants() {
             h('select', { onchange: (e) => { v.selections ||= {}; if (e.target.value) v.selections[o.id] = e.target.value; else delete v.selections[o.id]; v.manual = true; markDirty(); } },
               h('option', { value: '' }, '—'),
               o.values.map((val) => h('option', { value: val.id, selected: v.selections?.[o.id] === val.id }, val.name))))),
+          h('td', {}, spinFor(c.spins, { ...c.defaults, ...v.selections })?.name || h('span', { class: 'pill warn' }, 'none')),
           h('td', {}, h('button', { class: 'small danger', onclick: () => { c.variants.splice(c.variants.indexOf(v), 1); markDirty(); renderTab(); } }, '×'))))))) : h('div', { class: 'empty' }, 'No variants yet – import from Shopify or add one manually.'),
       h('div', { class: 'row', style: 'margin-top:10px' }, newIdInput,
         h('button', { onclick: () => { const id = newIdInput.value.trim(); if (!/^\d+$/.test(id)) return toast('Variant IDs are numbers', true); if (c.variants.some((v) => v.id === id)) return toast('Already exists', true); c.variants.push({ id, title: '(manual)', options: [], selections: {}, manual: true }); markDirty(); renderTab(); } }, '+ Add variant manually'))));
@@ -565,9 +567,9 @@ iframe.contentWindow.postMessage({ type: 'sofa3d:setVariant', variantId: '461234
   const block = (title, sub, code) => h('div', { class: 'card' }, copyBtn(() => code), h('h3', {}, title), h('p', { class: 'sub' }, sub), h('pre', { class: 'code' }, code));
   return h('div', {},
     !c.shopify?.handle ? h('div', { class: 'card' }, h('span', { class: 'pill warn' }, 'No Shopify handle set'), ' Set it in “Shopify variants” so the universal snippet can find this product.') : null,
-    block('1 · Universal theme snippet (recommended)', 'Add once to your product template (Custom Liquid block or main-product section). Products with a 3D configurator show it; others show nothing. Variant clicks are detected automatically.', themeSnippet),
+    block('1 · Universal theme snippet (recommended)', 'Add once to your product template (Custom Liquid block or main-product section). Products with 360° images show the viewer; others show nothing. Variant clicks are detected automatically.', themeSnippet),
     block('2 · This product only', 'Use on a specific page or a theme without Liquid access.', fixedSnippet),
-    block('3 · Plain iframe', 'Static embed. Add ?variant=ID to pre-select, ?ui=1 for built-in option buttons, ?bg=ffffff for a background colour.', iframe),
+    block('3 · Plain iframe', 'Static embed. Add ?variant=ID to pre-select, ?ui=1 for built-in option buttons, ?bg=ffffff (or ?bg=transparent) to override the background.', iframe),
     block('JavaScript API', 'For custom themes or headless storefronts.', jsApi),
     h('div', { class: 'card' }, h('h3', {}, 'Links'), h('p', {},
       h('a', { href: `/embed/${p.id}?ui=1`, target: '_blank' }, 'Open standalone viewer ↗'), ' · ',

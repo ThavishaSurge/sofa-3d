@@ -1,84 +1,62 @@
-"""E2E: mock Shopify page (other origin) drives the 3D iframe. Run `npm run seed` first.
+"""E2E: mock Shopify page (other origin) drives the 360° iframe.
+Run `npm run seed -- <app_url> <password> <rendersDir>` first; it prints the product id.
 usage: python3 test/e2e/shopify_bridge.py PRODUCT_ID [app_url] [shop_url]"""
-import asyncio, json, sys
+import asyncio, sys, os
 from playwright.async_api import async_playwright
 PID=sys.argv[1]; APP=sys.argv[2] if len(sys.argv)>2 else 'http://localhost:3000'; SHOP=sys.argv[3] if len(sys.argv)>3 else 'http://localhost:4001'
-import os
 CHROME=dict(executable_path=os.environ['CHROME']) if os.environ.get('CHROME') else {}
 ok=[]; fail=[]
 def check(name, cond, extra=''):
     (ok if cond else fail).append(name); print(('PASS ' if cond else 'FAIL ')+name, extra)
-async def frame_state(pg):
+async def viewer_frame(pg):
     await pg.wait_for_selector('iframe', timeout=20000)
-    await pg.wait_for_function('true')
     for _ in range(50):
         fs=[fr for fr in pg.frames if '/embed/' in fr.url]
         if fs: break
         await pg.wait_for_timeout(200)
     f = fs[0]
-    await f.wait_for_function('window.__sofa3d && window.__sofa3d.root && document.getElementById("status").className==="hidden"', timeout=60000)
-    return f, await f.evaluate('window.__sofa3d.state()')
-async def settle(pg, f, expect_variant):
-    await f.wait_for_function(f'window.__sofa3d.state().variantId === "{expect_variant}" && document.getElementById("status").className==="hidden"', timeout=20000)
-    return await f.evaluate('window.__sofa3d.state()')
+    await f.wait_for_function('window.__sofa3d && document.getElementById("status").className==="hidden"', timeout=60000)
+    return f
+async def state(f): return await f.evaluate('window.__sofa3d.state()')
 async def main():
     async with async_playwright() as p:
-        b = await p.chromium.launch(**CHROME, args=['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'])
+        b = await p.chromium.launch(**CHROME)
         pg = await b.new_page(viewport={'width':1300,'height':850})
         errs=[]; pg.on('pageerror', lambda e: errs.append(str(e)))
-        # 1. product-id mode, default variant
+        # 1. product-id mode, default variant (Moss has renders)
         await pg.goto(f'{SHOP}/index.html?app={APP}&product={PID}')
-        f, st = await frame_state(pg)
+        f = await viewer_frame(pg)
+        st = await state(f)
         vid = await pg.eval_on_selector('#variant-id','e=>e.value')
-        check('initial variant synced', st['variantId']==vid, f"{vid} {st['selections']}")
-        # 2. click variant buttons like a shopper
-        for label in ['Velvet','Charcoal','Chaise Right','2 Seater']:
-            await pg.click(f'fieldset span:text-is("{label}")')
-            vid = await pg.eval_on_selector('#variant-id','e=>e.value')
-            st = await settle(pg, f, vid)
-            check(f'click {label} -> iframe variant {vid}', st['variantId']==vid, str(st['selections']))
-        check('chaise right visible', st['meshes']['Chaise_R_Base']['visible'] and not st['meshes']['Chaise_L_Base']['visible'])
-        check('2 seater scale', st['scale'][0]==0.8, str(st['scale']))
-        check('velvet + charcoal applied', st['meshes']['Base']['map']=='velvet.png' and st['meshes']['Base']['color']=='4a4a4c'.join(['#','']), str(st['meshes']['Base']))
-        legs=[v for k,v in st['meshes'].items() if k.startswith('Leg_')]
-        check('legs untouched by fabric/colour', len(legs)==4 and all(l['map'] is None and l['color']!='#4a4a4c' for l in legs), str(legs[:1]))
-        await pg.wait_for_timeout(600)
-        await pg.screenshot(path='/tmp/shop1.png')
-        # 3. JS API
-        await pg.evaluate("Sofa3D.setOptions({Fabric:'Linen', Colour:'Terracotta'})")
-        await f.wait_for_function("window.__sofa3d.state().selections.Colour==='Terracotta'", timeout=10000)
+        check('initial variant synced', st['variantId']==vid and st['frames']>0, str(st))
+        # 2. drag turns the product
+        box = await pg.eval_on_selector('iframe', 'e=>{const r=e.getBoundingClientRect();return [r.x+r.width/2, r.y+r.height/2]}')
+        await pg.mouse.move(*box); await pg.mouse.down(); await pg.mouse.move(box[0]+150, box[1], steps=10); await pg.mouse.up()
+        await pg.wait_for_timeout(800)
+        st2 = await state(f)
+        check('drag right turns to later angles', st2['frame'] != st['frame'], f"{st['frame']} -> {st2['frame']}")
+        # 3. a colour without renders says so, and switching back keeps the angle
+        await pg.click('fieldset span:text-is("Ash")')
+        await f.wait_for_function("window.__sofa3d.state().selections.Colour==='Ash'", timeout=10000)
+        check('colour without renders shows a message', 'No 360' in await f.inner_text('#status-text'))
+        await pg.click('fieldset span:text-is("Moss")')
+        await f.wait_for_function("window.__sofa3d.state().spin && document.getElementById('status').className==='hidden'", timeout=10000)
+        check('angle kept across colour changes', (await state(f))['frame']==st2['frame'])
+        # 4. JS API + deep link
+        await pg.evaluate("Sofa3D.setOptions({Colour:'Ash'})")
+        await f.wait_for_function("window.__sofa3d.state().selections.Colour==='Ash'", timeout=10000)
         check('JS API setOptions', True)
-        # 4. deep link ?variant=
-        target='46000000000050'
+        target = vid  # the Moss variant from step 1
         await pg.goto(f'{SHOP}/index.html?app={APP}&product={PID}&variant={target}')
-        f, st = await frame_state(pg)
-        st = await settle(pg, f, target)
-        check('deep-linked ?variant= preselected', st['variantId']==target, str(st['selections']))
-        # 5. handle mode (universal snippet)
-        await pg.goto(f'{SHOP}/index.html?app={APP}&product={PID}&mode=handle&handle=oslo-sofa')
-        f, st = await frame_state(pg)
-        check('handle lookup mounts iframe', bool(st['variantId']))
-        await pg.click('fieldset span:text-is("Boucle")')
-        vid = await pg.eval_on_selector('#variant-id','e=>e.value')
-        st = await settle(pg, f, vid)
-        check('handle mode syncs clicks', st['selections']['Fabric']=='Boucle')
+        f = await viewer_frame(pg)
+        check('deep-linked ?variant= preselected', (await state(f))['variantId']==target)
+        # 5. unknown handle renders nothing
         await pg.goto(f'{SHOP}/index.html?app={APP}&product={PID}&mode=handle&handle=no-such-sofa')
         await pg.wait_for_timeout(2500)
         hidden = await pg.eval_on_selector('[data-sofa3d-handle]','e=>e.style.display==="none" && !e.querySelector("iframe")')
         check('unknown handle renders nothing', hidden)
-        # 6. options-app style line item property overrides construction
-        await pg.goto(f'{SHOP}/index.html?app={APP}&product={PID}')
-        f, st = await frame_state(pg)
-        await pg.evaluate('''() => { const s=document.createElement('select'); s.name='properties[Construction]';
-          s.innerHTML='<option value="">Choose</option><option>Chaise Left</option><option>Chaise Right</option>';
-          document.getElementById('product-form').appendChild(s); }''')
-        await pg.select_option('select[name="properties[Construction]"]', 'Chaise Left')
-        await f.wait_for_function("window.__sofa3d.state().selections.Construction==='Chaise Left'", timeout=10000)
-        await pg.click('fieldset span:text-is("Terracotta")')
-        await f.wait_for_function("window.__sofa3d.state().selections.Colour==='Terracotta'", timeout=10000)
-        st = await f.evaluate('window.__sofa3d.state()')
-        check('line-item property option survives variant change', st['selections']['Construction']=='Chaise Left' and st['meshes']['Chaise_L_Base']['visible'], str(st['selections']))
         check('no page errors', not errs, str(errs))
         print(f'\n{len(ok)} passed, {len(fail)} failed')
         await b.close()
+        sys.exit(1 if fail else 0)
 asyncio.run(main())

@@ -1,6 +1,7 @@
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
+import sharp from 'sharp';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb, newId, emptyConfig } from './db.js';
 import { fetchShopifyProduct, normalizeShopifyProduct, mergeShopifyIntoConfig, norm, adminMode, adminGraphql, searchAdminHandles,
   authorizeUrl, validCallbackHmac, sameShop, exchangeCode } from './shopify.js';
+import { spinFor, FRAME_SIZES } from '../public/shared/spins.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -20,7 +22,7 @@ export function createApp(env = process.env) {
   if (!env.ADMIN_PASSWORD) console.warn('[sofa3d] ADMIN_PASSWORD not set – using "admin". Set it before deploying!');
   const SECRET = env.SESSION_SECRET || crypto.createHash('sha256').update('sofa3d:' + ADMIN_PASSWORD).digest('hex');
   const FRAME_ANCESTORS = (env.FRAME_ANCESTORS || '*').trim();
-  const MAX_MODEL_MB = Number(env.MAX_MODEL_MB || 100);
+  const MAX_UPLOAD_MB = Number(env.MAX_UPLOAD_MB || 50);
 
   const db = openDb(DATA_DIR);
   const app = express();
@@ -39,6 +41,14 @@ export function createApp(env = process.env) {
     db.prepare('SELECT * FROM assets WHERE product_id = ? ORDER BY created_at').all(productId);
   const assetUrl = (a) => `/files/${a.id}/${encodeURIComponent(a.name)}`;
   const assetDto = (a) => ({ id: a.id, kind: a.kind, name: a.name, size: a.size, url: assetUrl(a) });
+  // a frame is stored at every width in FRAME_SIZES: <id>.webp is the largest, <id>-m.webp / <id>-s.webp the others
+  const sizeFile = (file, s) => (s === 'l' ? file : file.replace(/\.webp$/, `-${s}.webp`));
+  const assetFiles = (a) => (a.kind === 'frame' ? Object.keys(FRAME_SIZES).map((s) => sizeFile(a.file, s)) : [a.file]);
+  const removeAsset = (a) => {
+    db.prepare('DELETE FROM assets WHERE id = ?').run(a.id);
+    for (const f of assetFiles(a)) fs.rmSync(path.join(UPLOAD_DIR, a.product_id, f), { force: true });
+  };
+  const variantSpin = (config, v) => spinFor(config.spins, { ...config.defaults, ...v.selections });
   const saveProduct = (id, name, config) => {
     db.prepare(`UPDATE products SET name = ?, shopify_handle = ?, config = ?, updated_at = datetime('now') WHERE id = ?`)
       .run(name, norm(config.shopify?.handle) || null, JSON.stringify(config), id);
@@ -96,9 +106,10 @@ export function createApp(env = process.env) {
   app.get('/api/products', requireAuth, (req, res) => {
     const rows = db.prepare('SELECT id, name, shopify_handle, config, updated_at FROM products ORDER BY updated_at DESC').all();
     res.json(rows.map((r) => {
-      const c = JSON.parse(r.config || '{}');
+      const c = { ...emptyConfig(), ...JSON.parse(r.config || '{}') };
       return { id: r.id, name: r.name, handle: r.shopify_handle, updatedAt: r.updated_at,
-        hasModel: !!c.modelAssetId, options: (c.options || []).length, variants: (c.variants || []).length };
+        spins: c.spins.filter((s) => s.frames?.length).length, options: c.options.length, variants: c.variants.length,
+        missing: c.variants.filter((v) => !variantSpin(c, v)).length };
     }));
   });
 
@@ -128,27 +139,22 @@ export function createApp(env = process.env) {
       const clash = db.prepare('SELECT id, name FROM products WHERE shopify_handle = ? AND id != ?').get(norm(config.shopify.handle), p.id);
       if (clash) return res.status(409).json({ error: `Shopify handle already used by "${clash.name}"` });
     }
+    // image sets may only list this product's own frames
+    const frames = new Set(getAssets(p.id).filter((a) => a.kind === 'frame').map((a) => a.id));
+    config.spins = (Array.isArray(config.spins) ? config.spins : []).map((s) => ({
+      id: String(s.id || newId(6)), name: String(s.name || '').slice(0, 200),
+      frames: (s.frames || []).filter((f) => frames.has(f)), match: s.match && typeof s.match === 'object' ? s.match : {},
+    }));
     saveProduct(p.id, name, config);
     res.json({ id: p.id, name, config, assets: getAssets(p.id).map(assetDto) });
   });
 
+  // Copies options and viewer settings. The 360° images are left behind: renders belong to one
+  // product (its fabric, colour and size), so a copy gets its own.
   function duplicateProduct(p, name) {
     const id = newId();
-    const dir = path.join(UPLOAD_DIR, id);
-    fs.mkdirSync(dir, { recursive: true });
-    let json = JSON.stringify({ ...p.config, shopify: { ...p.config.shopify, handle: '', fixed: {} }, variants: [] });
-    const tx = db.transaction(() => {
-      db.prepare('INSERT INTO products (id, name, config) VALUES (?, ?, ?)').run(id, String(name || p.name + ' (copy)').slice(0, 200), '{}');
-      for (const a of getAssets(p.id)) {
-        const nid = newId(12);
-        const file = nid + path.extname(a.file);
-        fs.copyFileSync(path.join(UPLOAD_DIR, p.id, a.file), path.join(dir, file));
-        db.prepare('INSERT INTO assets (id, product_id, kind, name, file, mime, size) VALUES (?,?,?,?,?,?,?)').run(nid, id, a.kind, a.name, file, a.mime, a.size);
-        json = json.split(`"${a.id}"`).join(`"${nid}"`);
-      }
-      db.prepare('UPDATE products SET config = ? WHERE id = ?').run(json, id);
-    });
-    tx();
+    const config = { ...p.config, shopify: { ...p.config.shopify, handle: '', fixed: {} }, variants: [], spins: [] };
+    db.prepare('INSERT INTO products (id, name, config) VALUES (?, ?, ?)').run(id, String(name || p.name + ' (copy)').slice(0, 200), JSON.stringify(config));
     return id;
   }
 
@@ -164,50 +170,78 @@ export function createApp(env = process.env) {
     res.json({ ok: true });
   });
 
-  const upload = multer({ dest: path.join(UPLOAD_DIR, 'tmp'), limits: { fileSize: MAX_MODEL_MB * 1024 * 1024 } });
-  const MODEL_EXT = ['.glb'];
-  const TEX_EXT = ['.jpg', '.jpeg', '.png', '.webp'];
-  const MIME = { '.glb': 'model/gltf-binary', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
+  // ---------- 360° image sets ----------
+  const upload = multer({ dest: path.join(UPLOAD_DIR, 'tmp'), limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024 } });
+  const IMAGE_EXT = ['.png', '.webp', '.jpg', '.jpeg'];
+  const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  const productDto = (id) => { const p = getProduct(id); return { id: p.id, name: p.name, config: p.config, assets: getAssets(p.id).map(assetDto) }; };
 
-  app.post('/api/products/:id/assets', requireAuth, upload.array('files', 50), (req, res) => {
+  app.post('/api/products/:id/spins', requireAuth, (req, res) => {
     const p = getProduct(req.params.id);
-    const files = req.files || [];
+    if (!p) return res.status(404).json({ error: 'Not found' });
+    const spin = { id: newId(6), name: String(req.body?.name || 'New image set').slice(0, 200), frames: [], match: {} };
+    for (const [o, v] of Object.entries(req.body?.match || {})) {
+      if (p.config.options.some((x) => x.id === o && x.values.some((y) => y.id === v))) spin.match[o] = v;
+    }
+    p.config.spins.push(spin);
+    saveProduct(p.id, p.name, p.config);
+    res.status(201).json({ spin, ...productDto(p.id) });
+  });
+
+  // Adds angle images to a set, in file-name order (MOSS0001.png, MOSS0002.png …). Each one is stored as
+  // WebP at three widths; transparency is kept. ?replace=1 removes the set's current images first.
+  app.post('/api/products/:id/spins/:spinId/frames', requireAuth, upload.array('files', 60), wrap(async (req, res) => {
+    const files = (req.files || []).sort((a, b) => byName(a.originalname, b.originalname));
     const cleanup = () => files.forEach((f) => fs.rmSync(f.path, { force: true }));
-    if (!p) { cleanup(); return res.status(404).json({ error: 'Not found' }); }
-    if (!files.length) return res.status(400).json({ error: 'No files uploaded' });
+    const p = getProduct(req.params.id);
+    const spin = p?.config.spins.find((s) => s.id === req.params.spinId);
+    if (!spin) { cleanup(); return res.status(404).json({ error: 'Not found' }); }
+    const images = files.filter((f) => IMAGE_EXT.includes(path.extname(f.originalname).toLowerCase()));
+    if (!images.length) { cleanup(); return res.status(400).json({ error: 'No images uploaded. Use .png (transparent), .webp or .jpg files.' }); }
     const dir = path.join(UPLOAD_DIR, p.id);
     fs.mkdirSync(dir, { recursive: true });
     const created = [];
-    for (const f of files) {
-      const ext = path.extname(f.originalname).toLowerCase();
-      const kind = MODEL_EXT.includes(ext) ? 'model' : TEX_EXT.includes(ext) ? 'texture' : null;
-      if (!kind) { fs.rmSync(f.path, { force: true }); continue; }
-      const id = newId(12);
-      const file = id + ext;
-      fs.renameSync(f.path, path.join(dir, file));
-      const name = path.basename(f.originalname).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
-      db.prepare('INSERT INTO assets (id, product_id, kind, name, file, mime, size) VALUES (?,?,?,?,?,?,?)')
-        .run(id, p.id, kind, name, file, MIME[ext], f.size);
-      created.push(db.prepare('SELECT * FROM assets WHERE id = ?').get(id));
+    try {
+      for (const f of images) {
+        const id = newId(12);
+        const file = `${id}.webp`;
+        const meta = await sharp(f.path).metadata().catch(() => null);
+        if (!meta?.width) throw new Error(`${f.originalname} is not a readable image`);
+        let size = 0;
+        for (const [s, width] of Object.entries(FRAME_SIZES)) {
+          const out = path.join(dir, sizeFile(file, s));
+          await sharp(f.path).resize({ width, withoutEnlargement: true }).webp({ quality: 80, alphaQuality: 80, effort: 4 }).toFile(out);
+          if (s === 'l') size = fs.statSync(out).size;
+        }
+        const name = path.basename(f.originalname, path.extname(f.originalname)).replace(/[^\w.\- ()]/g, '_').slice(0, 120) + '.webp';
+        db.prepare('INSERT INTO assets (id, product_id, kind, name, file, mime, size) VALUES (?,?,?,?,?,?,?)')
+          .run(id, p.id, 'frame', name, file, 'image/webp', size);
+        created.push(id);
+      }
+    } catch (e) {
+      for (const id of created) removeAsset(db.prepare('SELECT * FROM assets WHERE id = ?').get(id));
+      return res.status(400).json({ error: e.message });
+    } finally { cleanup(); }
+    // re-read: another batch of the same upload may have saved in the meantime
+    const fresh = getProduct(p.id);
+    const s = fresh.config.spins.find((x) => x.id === spin.id);
+    if (req.query.replace === '1') {
+      for (const old of s.frames) { const a = db.prepare('SELECT * FROM assets WHERE id = ? AND product_id = ?').get(old, p.id); if (a) removeAsset(a); }
+      s.frames = [];
     }
-    if (!created.length) return res.status(400).json({ error: 'Unsupported file type. Use .glb for models and .jpg/.png/.webp for textures.' });
-    // First model uploaded becomes the main model automatically.
-    const firstModel = created.find((a) => a.kind === 'model');
-    if (firstModel && !p.config.modelAssetId) {
-      p.config.modelAssetId = firstModel.id;
-      saveProduct(p.id, p.name, p.config);
-    }
-    res.status(201).json({ assets: created.map(assetDto), config: getProduct(p.id).config });
-  });
+    s.frames.push(...created);
+    saveProduct(fresh.id, fresh.name, fresh.config);
+    res.status(201).json(productDto(p.id));
+  }));
 
-  app.delete('/api/products/:id/assets/:assetId', requireAuth, (req, res) => {
-    const a = db.prepare('SELECT * FROM assets WHERE id = ? AND product_id = ?').get(req.params.assetId, req.params.id);
-    if (!a) return res.status(404).json({ error: 'Not found' });
-    db.prepare('DELETE FROM assets WHERE id = ?').run(a.id);
-    fs.rmSync(path.join(UPLOAD_DIR, a.product_id, a.file), { force: true });
+  app.delete('/api/products/:id/spins/:spinId', requireAuth, (req, res) => {
     const p = getProduct(req.params.id);
-    if (p.config.modelAssetId === a.id) { p.config.modelAssetId = null; saveProduct(p.id, p.name, p.config); }
-    res.json({ ok: true, config: getProduct(req.params.id).config });
+    const spin = p?.config.spins.find((s) => s.id === req.params.spinId);
+    if (!spin) return res.status(404).json({ error: 'Not found' });
+    for (const f of spin.frames) { const a = db.prepare('SELECT * FROM assets WHERE id = ? AND product_id = ?').get(f, p.id); if (a) removeAsset(a); }
+    p.config.spins = p.config.spins.filter((s) => s !== spin);
+    saveProduct(p.id, p.name, p.config);
+    res.json(productDto(p.id));
   });
 
   app.post('/api/products/:id/import-variants', requireAuth, wrap(async (req, res) => {
@@ -277,11 +311,8 @@ export function createApp(env = process.env) {
   };
   const putSettings = (s) => db.prepare("INSERT INTO settings (key, value) VALUES ('sync', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(s));
 
-  // Option values the product actually uses that have no effect yet – these need a human.
-  function unfilled(config) {
-    const used = new Set(config.variants.flatMap((v) => Object.values(v.selections || {})));
-    return config.options.flatMap((o) => o.values.filter((v) => used.has(v.id) && !(v.effects || []).length).map((v) => `${o.name}: ${v.name}`));
-  }
+  // Variants with no 360° image set yet – their renders still need uploading.
+  const unfilled = (config) => config.variants.filter((v) => !variantSpin(config, v)).map((v) => v.title);
   const unmapped = (config) => config.variants.filter((v) => config.options.some((o) => !v.selections?.[o.id])).map((v) => v.title);
 
   async function runSync(opts, { dryRun = false } = {}) {
@@ -304,7 +335,7 @@ export function createApp(env = process.env) {
         r.title = sp.title; r.status = sp.status; r.tags = sp.tags; r.variants = sp.variants.length;
         if (!p && !template) throw new Error('Not in the app yet and no template product chosen');
         r.action = p ? 'updated' : 'created';
-        const base = p ? p.config : { ...template.config, shopify: { ...template.config.shopify, handle: '', fixed: {} }, variants: [] };
+        const base = p ? p.config : { ...template.config, shopify: { ...template.config.shopify, handle: '', fixed: {} }, variants: [], spins: [] };
         const config = mergeShopifyIntoConfig(base, sp);
         if (s.shopDomain) config.shopify.shopDomain = s.shopDomain;
         r.fixed = Object.entries(config.shopify.fixed || {}).map(([oid, vid]) => {
@@ -314,7 +345,7 @@ export function createApp(env = process.env) {
         r.unfilled = unfilled(config);
         r.unmapped = unmapped(config).length;
         if (!dryRun) {
-          // a new product is copied from the template first; the copy has new asset ids, so merge into the copy
+          // a new product is copied from the template first, then the Shopify data is merged into the copy
           if (!p) p = getProduct(duplicateProduct(template, sp.title));
           const final = row ? config : mergeShopifyIntoConfig(p.config, sp);
           if (s.shopDomain) final.shopify.shopDomain = s.shopDomain;
@@ -398,11 +429,13 @@ export function createApp(env = process.env) {
   const cors = (req, res, next) => { res.set('Access-Control-Allow-Origin', '*'); next(); };
 
   function publicConfig(p) {
-    const assets = {};
-    for (const a of getAssets(p.id)) assets[a.id] = { kind: a.kind, name: a.name, url: assetUrl(a) };
-    const { variants, ...rest } = p.config;
+    const frames = new Map(getAssets(p.id).filter((a) => a.kind === 'frame').map((a) => [a.id, assetUrl(a)]));
+    const { variants, spins, shopify, options, defaults, viewer } = p.config;
     return {
-      id: p.id, name: p.name, ...rest, assets,
+      id: p.id, name: p.name, viewer, shopify, defaults,
+      options: options.map((o) => ({ id: o.id, name: o.name, values: o.values.map((v) => ({ id: v.id, name: v.name, aliases: v.aliases || [] })) })),
+      // each frame is a URL; add ?s=s or ?s=m for the smaller widths
+      spins: spins.map((s) => ({ id: s.id, name: s.name, match: s.match, frames: s.frames.map((f) => frames.get(f)).filter(Boolean) })),
       variants: (variants || []).map((v) => ({ id: v.id, title: v.title, selections: v.selections })),
     };
   }
@@ -418,7 +451,8 @@ export function createApp(env = process.env) {
     const handle = norm(req.query.handle);
     const row = handle && db.prepare('SELECT id FROM products WHERE shopify_handle = ?').get(handle);
     res.set('Cache-Control', 'public, max-age=60');
-    if (!row) return res.status(404).json({ error: 'No 3D configurator for this product' });
+    // a product whose renders aren't uploaded yet keeps its normal gallery on the store
+    if (!row || !getProduct(row.id).config.spins.some((s) => s.frames.length)) return res.status(404).json({ error: 'No 360° view for this product' });
     res.json({ id: row.id });
   });
 
@@ -427,7 +461,8 @@ export function createApp(env = process.env) {
     if (!a) return res.status(404).end();
     res.set('Cache-Control', 'public, max-age=31536000, immutable');
     res.type(a.mime || 'application/octet-stream');
-    res.sendFile(path.join(UPLOAD_DIR, a.product_id, a.file));
+    const s = a.kind === 'frame' && FRAME_SIZES[req.query.s] ? req.query.s : 'l';
+    res.sendFile(path.join(UPLOAD_DIR, a.product_id, sizeFile(a.file, s)));
   });
 
   // ---------- iframe page ----------
@@ -439,7 +474,7 @@ export function createApp(env = process.env) {
   const embedHtml = fs.readFileSync(path.join(ROOT, 'public/viewer/embed.html'), 'utf8');
   app.get('/embed/:id', frameHeaders, (req, res) => {
     const p = getProduct(req.params.id);
-    if (!p) return res.status(404).type('html').send('<p style="font-family:sans-serif">3D model not found</p>');
+    if (!p) return res.status(404).type('html').send('<p style="font-family:sans-serif">360° view not found</p>');
     res.set('Cache-Control', 'no-cache');
     res.type('html').send(embedHtml
       .replace('__TITLE__', () => p.name.replace(/[<>&"]/g, ''))
@@ -453,7 +488,7 @@ export function createApp(env = process.env) {
   });
 
   // ---------- static ----------
-  app.use('/vendor/three', express.static(path.join(ROOT, 'node_modules/three'), { maxAge: '7d' }));
+  app.use('/shared', express.static(path.join(ROOT, 'public/shared'), { maxAge: '5m' }));
   app.use('/viewer', express.static(path.join(ROOT, 'public/viewer'), { maxAge: '5m' }));
   app.use('/admin', express.static(path.join(ROOT, 'public/admin'), { maxAge: 0 }));
   app.use('/demo', express.static(path.join(ROOT, 'public/demo'), { maxAge: 0 }));

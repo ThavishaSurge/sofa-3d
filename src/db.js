@@ -21,7 +21,7 @@ export function openDb(dataDir) {
     CREATE TABLE IF NOT EXISTS assets (
       id TEXT PRIMARY KEY,
       product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL,           -- model | texture
+      kind TEXT NOT NULL,           -- frame (older installs may still have model | texture rows)
       name TEXT NOT NULL,           -- original file name
       file TEXT NOT NULL,           -- stored file name (relative to product dir)
       mime TEXT,
@@ -47,10 +47,12 @@ export function newId(len = 10) {
 
 export function emptyConfig() {
   return {
-    modelAssetId: null,
-    viewer: { background: 'transparent', autoRotate: false, exposure: 1, showFloorShadow: true },
+    // the renders are transparent PNGs, so the background colour is added by the viewer;
+    // reverse flips the drag direction, startFrame is the angle shown first
+    viewer: { background: '#ffffff', autoRotate: false, reverse: false, startFrame: 0 },
     shopify: { shopDomain: '', handle: '' },
-    options: [],   // [{id,name,values:[{id,name,aliases:[],swatch,effects:[]}]}]
+    spins: [],     // [{id,name,frames:[assetId...],match:{optionId:valueId}}] – one 360° image set per look
+    options: [],   // [{id,name,values:[{id,name,aliases:[]}]}]
     variants: [],  // [{id,title,options:[...], selections:{optionId:valueId}}]
     defaults: {},  // {optionId: valueId}
   };

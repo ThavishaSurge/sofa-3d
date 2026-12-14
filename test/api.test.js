@@ -5,11 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { createApp } from '../src/server.js';
+import sharp from 'sharp';
 import { fakeShopifyProduct } from '../scripts/seed-demo.js';
+import { spinFor } from '../public/shared/spins.js';
 
 let server, base, shop, shopBase, cookie = '';
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sofa3d-test-'));
-const SAMPLE = path.resolve('sample');
+// a transparent 1600×1200 render, like the ones the 3D artist sends
+const frame = (shade) => sharp({ create: { width: 1600, height: 1200, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+  .composite([{ input: { create: { width: 900, height: 400, channels: 4, background: { r: shade, g: 80, b: 60, alpha: 1 } } }, left: 350, top: 500 }])
+  .png().toBuffer();
 
 async function call(method, url, body, { auth = true } = {}) {
   const opts = { method, headers: auth ? { cookie } : {} };
@@ -24,7 +29,6 @@ async function call(method, url, body, { auth = true } = {}) {
 }
 
 before(async () => {
-  if (!fs.existsSync(path.join(SAMPLE, 'sofa.glb'))) throw new Error('Run `npm run sample` first');
   const { app } = createApp({ DATA_DIR: dataDir, ADMIN_PASSWORD: 'secret', FRAME_ANCESTORS: 'https://shop.example.com https://admin.shopify.com' });
   server = app.listen(0);
   base = `http://127.0.0.1:${server.address().port}`;
@@ -49,29 +53,75 @@ test('admin API requires login', async () => {
   assert.equal((await call('GET', '/api/me')).json.loggedIn, true);
 });
 
-test('create product and upload model + textures', async () => {
+let spinId;
+test('create product and upload a 360° image set', async () => {
   const p = await call('POST', '/api/products', { name: 'Test Sofa' });
   assert.equal(p.status, 201);
   pid = p.json.id;
+  const sp = await call('POST', `/api/products/${pid}/spins`, { name: 'Moss', match: { nope: 'x' } });
+  assert.equal(sp.status, 201);
+  assert.deepEqual(sp.json.spin.match, {}, 'unknown options are dropped');
+  spinId = sp.json.spin.id;
   const fd = new FormData();
-  for (const f of ['sofa.glb', 'linen.png', 'velvet.png']) fd.append('files', new Blob([fs.readFileSync(path.join(SAMPLE, f))]), f);
+  // sent out of order: the set is sorted by file name, numbers compared as numbers
+  for (const [n, shade] of [['MOSS10.png', 30], ['MOSS2.png', 20], ['MOSS1.png', 10]]) fd.append('files', new Blob([await frame(shade)]), n);
   fd.append('files', new Blob(['nope']), 'evil.exe');
-  const up = await call('POST', `/api/products/${pid}/assets`, fd);
-  assert.equal(up.status, 201);
+  const up = await call('POST', `/api/products/${pid}/spins/${spinId}/frames`, fd);
+  assert.equal(up.status, 201, JSON.stringify(up.json));
   assert.equal(up.json.assets.length, 3, 'unsupported file is skipped');
-  const model = up.json.assets.find((a) => a.kind === 'model');
-  assert.equal(up.json.config.modelAssetId, model.id, 'first model becomes main model');
-  const file = await fetch(base + model.url);
-  assert.equal(file.status, 200);
-  assert.equal(file.headers.get('content-type'), 'model/gltf-binary');
-  assert.equal((await file.arrayBuffer()).byteLength, fs.statSync(path.join(SAMPLE, 'sofa.glb')).size);
+  const names = up.json.config.spins[0].frames.map((id) => up.json.assets.find((a) => a.id === id).name);
+  assert.deepEqual(names, ['MOSS1.webp', 'MOSS2.webp', 'MOSS10.webp']);
+  const url = up.json.assets[0].url;
+  const large = await fetch(base + url);
+  assert.equal(large.status, 200);
+  assert.equal(large.headers.get('content-type'), 'image/webp');
+  const meta = await sharp(Buffer.from(await large.arrayBuffer())).metadata();
+  assert.equal(meta.width, 1600, 'never enlarged');
+  assert.ok(meta.hasAlpha, 'transparency kept');
+  assert.equal((await sharp(Buffer.from(await (await fetch(base + url + '?s=s')).arrayBuffer())).metadata()).width, 800);
+  assert.equal((await sharp(Buffer.from(await (await fetch(base + url + '?s=m')).arrayBuffer())).metadata()).width, 1200);
 });
 
-test('rejects upload with only unsupported files', async () => {
+test('rejects frames that are not images', async () => {
   const fd = new FormData();
   fd.append('files', new Blob(['x']), 'a.txt');
-  const r = await call('POST', `/api/products/${pid}/assets`, fd);
+  assert.equal((await call('POST', `/api/products/${pid}/spins/${spinId}/frames`, fd)).status, 400);
+  const bad = new FormData();
+  bad.append('files', new Blob(['not a png']), 'b.png');
+  const r = await call('POST', `/api/products/${pid}/spins/${spinId}/frames`, bad);
   assert.equal(r.status, 400);
+  assert.match(r.json.error, /b\.png/);
+  assert.equal((await call('GET', `/api/products/${pid}`)).json.assets.length, 3, 'nothing half-saved');
+});
+
+test('replace swaps a set\'s images and deletes the old files; delete removes the set', async () => {
+  const p = (await call('GET', `/api/products/${pid}`)).json;
+  const sp = (await call('POST', `/api/products/${pid}/spins`, { name: 'Ash' })).json.spin;
+  const add = async (q) => { const fd = new FormData(); fd.append('files', new Blob([await frame(90)]), 'ASH1.png'); return call('POST', `/api/products/${pid}/spins/${sp.id}/frames${q}`, fd); };
+  const first = (await add('')).json;
+  const oldUrl = first.assets.find((a) => a.id === first.config.spins.find((s) => s.id === sp.id).frames[0]).url;
+  const r = (await add('?replace=1')).json;
+  assert.equal(r.config.spins.find((s) => s.id === sp.id).frames.length, 1);
+  assert.equal((await fetch(base + oldUrl)).status, 404);
+  const d = await call('DELETE', `/api/products/${pid}/spins/${sp.id}`);
+  assert.deepEqual(d.json.config.spins.map((s) => s.name), ['Moss']);
+  assert.equal(d.json.assets.length, p.assets.length);
+});
+
+test('saving keeps only the product\'s own frames in a set', async () => {
+  const p = (await call('GET', `/api/products/${pid}`)).json;
+  p.config.spins[0].frames.push('someone-elses');
+  const r = await call('PUT', `/api/products/${pid}`, { name: p.name, config: p.config });
+  assert.equal(r.json.config.spins[0].frames.length, 3);
+});
+
+test('which image set shows: every condition must match, most conditions wins, none = fallback', () => {
+  const s = (id, match) => ({ id, match, frames: ['x'] });
+  const spins = [s('any', {}), s('moss', { col: 'moss' }), s('moss96', { col: 'moss', size: '96' }), { id: 'empty', match: { col: 'ash' }, frames: [] }];
+  assert.equal(spinFor(spins, { col: 'moss', size: '86' }).id, 'moss');
+  assert.equal(spinFor(spins, { col: 'moss', size: '96' }).id, 'moss96');
+  assert.equal(spinFor(spins, { col: 'ash' }).id, 'any', 'a set with no images is skipped');
+  assert.equal(spinFor(spins.slice(1), { col: 'oat' }), null);
 });
 
 test('import variants from Shopify storefront URL builds options and maps every variant', async () => {
@@ -86,10 +136,10 @@ test('import variants from Shopify storefront URL builds options and maps every 
   assert.equal(missing.status, 400);
 });
 
-test('re-import keeps existing options, effects and manual mappings', async () => {
+test('re-import keeps existing options, image set conditions and manual mappings', async () => {
   const p = (await call('GET', `/api/products/${pid}`)).json;
   const fabric = p.config.options.find((o) => o.name === 'Fabric');
-  fabric.values[0].effects = [{ type: 'texture', targets: ['Fabric'], map: p.assets.find((a) => a.name === 'linen.png').id, repeat: 2 }];
+  p.config.spins[0].match = { [fabric.id]: fabric.values[0].id };
   fabric.values[1].aliases = ['Velvet Luxe'];
   const v0 = p.config.variants[0];
   v0.selections[fabric.id] = fabric.values[1].id; v0.manual = true;
@@ -98,7 +148,8 @@ test('re-import keeps existing options, effects and manual mappings', async () =
   const c = r.json.config;
   assert.equal(c.options.length, 4, 'no duplicated options');
   assert.equal(c.options[0].values.length, 3, 'no duplicated values');
-  assert.equal(c.options[0].values[0].effects.length, 1, 'effects kept');
+  assert.deepEqual(c.spins[0].match, { [fabric.id]: fabric.values[0].id }, 'image set conditions kept');
+  assert.deepEqual(c.options[0].values[1].aliases, ['Velvet Luxe'], 'aliases kept');
   assert.equal(c.variants[0].selections[fabric.id], fabric.values[1].id, 'manual mapping kept');
 });
 
@@ -126,8 +177,10 @@ test('public endpoints: lookup by handle, config, embed page, embed.js', async (
 
   const pub = await call('GET', `/api/public/products/${pid}`, undefined, { auth: false });
   assert.equal(pub.status, 200);
-  assert.ok(pub.json.assets[pub.json.modelAssetId].url.startsWith('/files/'));
+  assert.ok(pub.json.spins[0].frames[0].startsWith('/files/'));
+  assert.equal(pub.json.spins[0].frames.length, 3);
   assert.equal(pub.json.variants[0].options, undefined, 'public payload is trimmed');
+  assert.equal(pub.json.assets, undefined);
 
   const page = await fetch(`${base}/embed/${pid}`);
   const html = await page.text();
@@ -139,7 +192,7 @@ test('public endpoints: lookup by handle, config, embed page, embed.js', async (
   const js = await fetch(`${base}/embed.js`);
   assert.equal(js.status, 200);
   assert.match(js.headers.get('content-type'), /javascript/);
-  assert.equal((await fetch(`${base}/vendor/three/build/three.module.js`)).status, 200);
+  assert.equal((await fetch(`${base}/shared/spins.js`)).status, 200, 'viewer can load the shared matching rule');
 });
 
 test('product names cannot inject script into the embed page', async () => {
@@ -156,26 +209,25 @@ test('delete product removes files', async () => {
   assert.equal((await call('GET', '/api/public/lookup?handle=oslo-sofa', undefined, { auth: false })).status, 404);
 });
 
-test('duplicate copies files and remaps asset ids, clears handle + variants', async () => {
+test('duplicate copies options and settings but not the 360° images; clears handle + variants', async () => {
   const p = (await call('POST', '/api/products', { name: 'Orig' })).json;
+  const sp = (await call('POST', `/api/products/${p.id}/spins`, { name: 'Moss' })).json.spin;
   const fd = new FormData();
-  fd.append('files', new Blob([fs.readFileSync(path.join(SAMPLE, 'sofa.glb'))]), 'sofa.glb');
-  fd.append('files', new Blob([fs.readFileSync(path.join(SAMPLE, 'linen.png'))]), 'linen.png');
-  const up = (await call('POST', `/api/products/${p.id}/assets`, fd)).json;
-  const tex = up.assets.find((a) => a.kind === 'texture').id;
-  const cfg = { ...up.config, shopify: { handle: 'orig-sofa' }, options: [{ id: 'f', name: 'Fabric', values: [{ id: 'l', name: 'Linen', effects: [{ type: 'texture', map: tex }] }] }], variants: [{ id: '1', selections: { f: 'l' } }] };
+  fd.append('files', new Blob([await frame(10)]), 'MOSS1.png');
+  const up = (await call('POST', `/api/products/${p.id}/spins/${sp.id}/frames`, fd)).json;
+  const cfg = { ...up.config, viewer: { ...up.config.viewer, background: '#f4f1ea' }, shopify: { handle: 'orig-sofa' },
+    options: [{ id: 'f', name: 'Fabric', values: [{ id: 'l', name: 'Linen', aliases: [] }] }], variants: [{ id: '1', selections: { f: 'l' } }] };
   await call('PUT', `/api/products/${p.id}`, { name: 'Orig', config: cfg });
   const d = await call('POST', `/api/products/${p.id}/duplicate`, { name: 'Copy' });
   assert.equal(d.status, 201);
   const copy = (await call('GET', `/api/products/${d.json.id}`)).json;
   assert.equal(copy.name, 'Copy');
-  assert.equal(copy.assets.length, 2);
-  assert.ok(!copy.assets.some((a) => a.id === tex));
-  assert.equal(copy.config.options[0].values[0].effects[0].map, copy.assets.find((a) => a.kind === 'texture').id);
-  assert.equal(copy.config.modelAssetId, copy.assets.find((a) => a.kind === 'model').id);
+  assert.equal(copy.assets.length, 0);
+  assert.equal(copy.config.spins.length, 0);
+  assert.equal(copy.config.options[0].values[0].name, 'Linen');
+  assert.equal(copy.config.viewer.background, '#f4f1ea');
   assert.equal(copy.config.shopify.handle, '');
   assert.equal(copy.config.variants.length, 0);
-  assert.equal((await fetch(base + copy.assets[0].url)).status, 200);
 });
 
 test('saving rejects the same Shopify variant ID on two rows', async () => {
@@ -192,11 +244,10 @@ const velvetJs = (handle, colors) => ({ title: 'Elevate in Velvet', handle, tags
 
 async function makeTemplate() {
   const t = (await call('POST', '/api/products', { name: 'Elevate template' })).json;
-  const fx = (color) => [{ type: 'color', targets: [], color }];
   const config = { ...t.config, options: [
-    { id: 'fab', name: 'Fabric', values: [{ id: 'hemp', name: 'Hemp Blend', aliases: [], effects: fx('#111111') }, { id: 'vel', name: 'Recycled Velvet', aliases: [], effects: fx('#222222') }] },
-    { id: 'sz', name: 'Size & Construction', values: [{ id: 's86', name: '86" - Standard', aliases: [], effects: fx('#333333') }, { id: 's96n', name: '96" - Natural', aliases: [], effects: fx('#444444') }] },
-    { id: 'col', name: 'Color', values: [{ id: 'moss', name: 'Moss', aliases: [], effects: fx('#555555') }] }] };
+    { id: 'fab', name: 'Fabric', values: [{ id: 'hemp', name: 'Hemp Blend', aliases: [] }, { id: 'vel', name: 'Recycled Velvet', aliases: [] }] },
+    { id: 'sz', name: 'Size & Construction', values: [{ id: 's86', name: '86" - Standard', aliases: [] }, { id: 's96n', name: '96" - Natural', aliases: [] }] },
+    { id: 'col', name: 'Color', values: [{ id: 'moss', name: 'Moss', aliases: [] }] }] };
   assert.equal((await call('PUT', `/api/products/${t.id}`, { name: t.name, config })).status, 200);
   return t.id;
 }
@@ -222,11 +273,11 @@ test('sync by handle creates from template, then updates in place', async () => 
   const res0 = r.json.results[0];
   assert.equal(res0.action, 'created', JSON.stringify(r.json));
   assert.deepEqual(res0.fixed, ['Fabric: Recycled Velvet', 'Size & Construction: 96" - Natural']);
-  assert.deepEqual(res0.unfilled, ['Color: Ash']);
+  assert.deepEqual(res0.unfilled, ['Moss', 'Ash'], 'new products need their own renders');
   const p = (await call('GET', `/api/products/${res0.id}`)).json;
   assert.equal(p.config.variants.length, 2);
   assert.ok(p.config.variants.every((v) => Object.keys(v.selections).length >= 2));
-  assert.equal((await call('GET', '/api/public/lookup?handle=velvet-a', undefined, { auth: false })).json.id, res0.id);
+  assert.equal((await call('GET', '/api/public/lookup?handle=velvet-a', undefined, { auth: false })).status, 404, 'no images yet: the store keeps its gallery');
   const again = await call('POST', '/api/shopify/sync', { settings });
   assert.equal(again.json.results[0].action, 'updated');
   assert.equal(again.json.results[0].id, res0.id);
@@ -322,7 +373,7 @@ test('fill variant IDs onto generated combination rows, and prune rows not sold'
   const p = (await call('GET', `/api/products/${tid}`)).json;
   const c = p.config;
   // rows as "Generate all combinations" makes them: every fabric × size × colour, no IDs
-  c.options.find((o) => o.id === 'col').values.push({ id: 'ash', name: 'Ash', aliases: [], effects: [] });
+  c.options.find((o) => o.id === 'col').values.push({ id: 'ash', name: 'Ash', aliases: [] });
   c.variants = [];
   for (const f of ['hemp', 'vel']) for (const z of ['s86', 's96n']) for (const k of ['moss', 'ash']) c.variants.push({ id: '', title: `${f}/${z}/${k}`, options: [], selections: { fab: f, sz: z, col: k }, manual: true });
   c.shopify = { shopDomain: shopBase, handle: 'velvet-fill' };

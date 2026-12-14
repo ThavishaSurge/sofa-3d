@@ -1,5 +1,5 @@
 /*!
- * Sofa 3D – Shopify bridge.
+ * Sofa 3D – Shopify bridge for the 360° product viewer.
  * Usage (product template):
  *   <div data-sofa3d-handle="{{ product.handle }}" data-variant="{{ product.selected_or_first_available_variant.id }}"></div>
  *   <script src="https://YOUR-APP.up.railway.app/embed.js" defer></script>
@@ -7,8 +7,8 @@
  *
  * Optional attributes: data-aspect="4/3" (or data-height="520px"), data-ui="1", data-bg="ffffff",
  *   data-autorotate="1", data-form="#product-form-id" (CSS selector of the product form)
- * Gallery mode – show the 3D view in the product gallery's main image area, with a "3D" tile
- *   left of the thumbnail bar (3D is active on load; clicking a photo thumbnail shows photos):
+ * Gallery mode – show the 360° view in the product gallery's main image area, with a "360°" tile
+ *   left of the thumbnail bar (360° is active on load; clicking a photo thumbnail shows photos):
  *   data-gallery=".product-main-image"  (the gallery box)
  *   data-gallery-thumbs=".js-product-images-nav"  (the thumbnail bar inside it)
  * JS API: window.Sofa3D.setVariant(id), window.Sofa3D.setOptions({Fabric:'Linen'})
@@ -98,9 +98,9 @@
       (el.getAttribute('data-height') ? 'height:' + el.getAttribute('data-height') + ';' : 'aspect-ratio:' + (el.getAttribute('data-aspect') || '4/3') + ';');
     var iframe = document.createElement('iframe');
     iframe.src = BASE + '/embed/' + encodeURIComponent(productId) + (params.toString() ? '?' + params : '');
-    iframe.title = el.getAttribute('data-title') || '3D view';
+    iframe.title = el.getAttribute('data-title') || '360° view';
     iframe.loading = 'lazy';
-    iframe.allow = 'fullscreen; xr-spatial-tracking';
+    iframe.allow = 'fullscreen';
     iframe.setAttribute('allowfullscreen', '');
     iframe.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent;';
     wrap.appendChild(iframe);
@@ -114,8 +114,8 @@
   }
 
   // ---------- gallery mode ----------
-  var CUBE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">' +
-    '<path d="M12 2.8 20 7v10l-8 4.2L4 17V7z"/><path d="M4 7l8 4.2L20 7M12 11.2V21.2"/></svg>';
+  var ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M3 12c0-2.2 4-4 9-4s9 1.8 9 4c0 1.7-2.4 3.2-6 3.8"/><path d="m11 13.5 2.4 2.3-2.4 2.4"/><path d="M3 12c0 1.6 2.2 3 5.5 3.6"/></svg>';
   function injectCss() {
     if (document.getElementById('sofa3d-css')) return;
     var st = document.createElement('style');
@@ -159,7 +159,7 @@
       return t && t.offsetHeight > 0 && t.querySelector('img') ? t : null;
     }
     // the bar is meant to show (not hidden by the theme, as on phones) but its slider or images
-    // haven't finished setting up yet – measuring now would size the 3D view wrongly
+    // haven't finished setting up yet – measuring now would size the 360° view wrongly
     function pending() {
       var t = thumbsSel && box.querySelector(thumbsSel);
       if (!t || getComputedStyle(t).display === 'none' || Date.now() - started > 10000) return false;
@@ -169,7 +169,7 @@
     }
     function set(v) {
       on = v;
-      // the main slider's dots/progress bar describe the photos, not the 3D view
+      // the main slider's dots/progress bar describe the photos, not the 360° view
       [].forEach.call(box.querySelectorAll('.slick-dots'), function (d) {
         if (!(thumbsSel && d.closest(thumbsSel))) d.style.visibility = on ? 'hidden' : '';
       });
@@ -196,7 +196,7 @@
         var img = t.querySelector('.slick-slide img, img');
         var size = Math.round((img && img.getBoundingClientRect().height) || 64);
         var gap = 10, tr = t.getBoundingClientRect();
-        // the bar's "previous" arrow may hang outside it on the left – keep it clear of the 3D tile
+        // the bar's "previous" arrow may hang outside it on the left – keep it clear of the 360° tile
         var prev = t.querySelector('.slick-prev'), over = prev && prev.offsetWidth ? Math.max(0, Math.round(tr.left - prev.getBoundingClientRect().left)) : 0;
         var want = size + gap + over;
         if (parseFloat(t.style.marginLeft || 0) !== want) {
@@ -206,15 +206,15 @@
         }
         stage.style.height = Math.max(0, tr.top - br.top - gap) + 'px';
         btn.className = 'sofa3d-thumb';
-        btn.innerHTML = CUBE + '<span>3D</span>';
-        btn.setAttribute('aria-label', 'View in 3D');
+        btn.innerHTML = ICON + '<span>360°</span>';
+        btn.setAttribute('aria-label', 'View in 360°');
         btn.style.cssText = 'width:' + size + 'px;height:' + size + 'px;left:' + (tr.left - br.left - over - gap - size) + 'px;top:' +
           (tr.top - br.top + (tr.height - size) / 2) + 'px;';
       } else { // no visible thumbnail bar (e.g. mobile): a floating toggle on the image
         stage.style.height = box.clientHeight + 'px';
         btn.className = 'sofa3d-thumb is-pill';
-        btn.innerHTML = on ? '<span>Photos</span>' : CUBE + '<span>View in 3D</span>';
-        btn.setAttribute('aria-label', on ? 'Show photos' : 'View in 3D');
+        btn.innerHTML = on ? '<span>Photos</span>' : ICON + '<span>View in 360°</span>';
+        btn.setAttribute('aria-label', on ? 'Show photos' : 'View in 360°');
         btn.style.cssText = 'left:12px;bottom:12px;';
       }
     }

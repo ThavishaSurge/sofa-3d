@@ -12,7 +12,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY public ./public
-# Railway: attach a volume mounted at /data (database + uploaded models/textures live there)
+# Railway: attach a volume mounted at /data (database + uploaded 360° images live there)
 ENV DATA_DIR=/data
 EXPOSE 3000
 CMD ["node", "src/server.js"]
